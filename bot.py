@@ -135,7 +135,7 @@ bot = VintedBot()
     ratio="Revente x? (défaut 2 = annonce 2x moins chère que le marché)",
     prix_max="Prix max de l'annonce en € (optionnel)",
 )
-async def watch(i: discord.Interaction, recherche: str, ratio: float = 2.0, prix_max: float = 0):
+async def watch(i: discord.Interaction, recherche: str, ratio: float = 2.0, prix_max: float = 0.0):
     watches = load_watches()
     watches.append({"query": recherche.lower(), "ratio": ratio, "max_price": prix_max})
     save_watches(watches)
