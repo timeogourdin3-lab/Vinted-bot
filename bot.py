@@ -22,7 +22,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
-ALERT_CHANNEL_ID = int(os.getenv("ALERT_CHANNEL_ID", "0"))
+ALERT_CHANNEL_ID = int((os.getenv("ALERT_CHANNEL_ID", "0") or "0").strip().strip('"'))
 VINTED_DOMAIN = os.getenv("VINTED_DOMAIN", "www.vinted.fr")
 SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", "30"))        # secondes
 MARKET_REFRESH = int(os.getenv("MARKET_REFRESH", "900"))     # secondes
@@ -197,12 +197,42 @@ async def list_watches(i: discord.Interaction):
     await i.response.send_message("\n".join(lines))
 
 
+async def get_alert_channel():
+    """Retourne (salon, erreur)."""
+    ch = bot.get_channel(ALERT_CHANNEL_ID)
+    if ch:
+        return ch, None
+    try:
+        return await bot.fetch_channel(ALERT_CHANNEL_ID), None
+    except discord.NotFound:
+        guilds = ", ".join(g.name for g in bot.guilds) or "aucun"
+        return None, (f"❌ L'ID `{ALERT_CHANNEL_ID}` ne correspond à aucun salon visible par le bot.\n"
+                      f"Serveurs du bot : {guilds}\n"
+                      "👉 Tape /salon dans le salon voulu pour obtenir le bon ID.")
+    except discord.Forbidden:
+        return None, ("❌ Le bot n'a pas la permission de voir ce salon. "
+                      "Ajoute-le dans les permissions du salon (Voir le salon, Envoyer des messages, Intégrer des liens).")
+    except Exception as e:
+        return None, f"❌ Erreur : {e}"
+
+
+@bot.tree.command(name="salon", description="Utiliser ce salon pour les alertes et afficher son ID")
+async def salon(i: discord.Interaction):
+    global ALERT_CHANNEL_ID
+    ALERT_CHANNEL_ID = i.channel_id
+    await i.response.send_message(
+        f"✅ Ce salon est maintenant utilisé pour les alertes.\n"
+        f"ID de ce salon : `{i.channel_id}`\n"
+        "Mets cet ID dans la variable ALERT_CHANNEL_ID sur Railway pour le garder après un redémarrage.",
+        ephemeral=True)
+
+
 @bot.tree.command(name="test", description="Envoie une alerte de test avec photo")
 async def test(i: discord.Interaction, recherche: str = "nike"):
     await i.response.defer(ephemeral=True)
-    channel = bot.get_channel(ALERT_CHANNEL_ID)
-    if channel is None:
-        return await i.followup.send("❌ Salon introuvable : vérifie ALERT_CHANNEL_ID sur Railway.")
+    channel, err = await get_alert_channel()
+    if err:
+        return await i.followup.send(err)
     items = await vinted.search(norm(recherche), per_page=5, order="newest_first")
     if not items:
         return await i.followup.send(
@@ -216,8 +246,9 @@ async def test(i: discord.Interaction, recherche: str = "nike"):
 
 @tasks.loop(seconds=SCAN_INTERVAL)
 async def scanner():
-    channel = bot.get_channel(ALERT_CHANNEL_ID)
-    if channel is None:
+    channel, err = await get_alert_channel()
+    if err:
+        print(f"[scan] {err}")
         return
     for w in load_watches():
         try:
@@ -279,6 +310,6 @@ async def send_alert(channel, it: dict, price: float, market: float, query: str,
 
 
 if __name__ == "__main__":
-    if not TOKEN or not ALERT_CHANNEL_ID:
-        raise SystemExit("Renseigne DISCORD_TOKEN et ALERT_CHANNEL_ID dans le fichier .env")
+    if not TOKEN:
+        raise SystemExit("Renseigne DISCORD_TOKEN")
     bot.run(TOKEN)
