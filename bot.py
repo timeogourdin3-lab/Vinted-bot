@@ -42,6 +42,10 @@ HEADERS = {
 
 
 # ---------- Stockage ----------
+def norm(t: str) -> str:
+    return t.replace("\u2019", "'").strip().lower()
+
+
 def load_watches() -> list[dict]:
     if DATA_FILE.exists():
         return json.loads(DATA_FILE.read_text(encoding="utf-8"))
@@ -131,24 +135,47 @@ bot = VintedBot()
 
 @bot.tree.command(name="watch", description="Surveiller une recherche Vinted")
 @app_commands.describe(
-    recherche="Ex: nike tech fleece, iphone 13, jordan 1",
-    ratio="Revente x? (défaut 2 = annonce 2x moins chère que le marché)",
+    recherche="Ex: arc'teryx beta, game boy color",
+    ratio="Revente x? (défaut 2 = annonce 2x moins chère que la revente)",
     prix_max="Prix max de l'annonce en € (optionnel)",
+    prix_revente="Ton prix de revente réel en € (sinon médiane Vinted)",
+    mots_cles="Le titre doit contenir un de ces mots, séparés par une virgule (ex: beta,alpha)",
+    exclure="Ignorer si le titre contient (ex: bonnet,gants,enfant)",
 )
-async def watch(i: discord.Interaction, recherche: str, ratio: float = 2.0, prix_max: float = 0.0):
+async def watch(i: discord.Interaction, recherche: str, ratio: float = 2.0,
+                prix_max: float = 0.0, prix_revente: float = 0.0,
+                mots_cles: str = "", exclure: str = ""):
     watches = load_watches()
-    watches.append({"query": recherche.lower(), "ratio": ratio, "max_price": prix_max})
+    watches.append({
+        "query": norm(recherche),
+        "ratio": ratio,
+        "max_price": prix_max,
+        "resale": prix_revente,
+        "keywords": [k.strip().lower() for k in mots_cles.split(",") if k.strip()],
+        "exclude": [k.strip().lower() for k in exclure.split(",") if k.strip()],
+    })
     save_watches(watches)
-    await i.response.send_message(
-        f"✅ Surveillance ajoutée : **{recherche}** (x{ratio}"
-        + (f", max {prix_max}€" if prix_max else "") + ")"
-    )
+    txt = f"✅ Surveillance ajoutée : **{recherche}** (x{ratio}"
+    if prix_max:
+        txt += f", max {prix_max}€"
+    if prix_revente:
+        txt += f", revente {prix_revente}€"
+    txt += ")"
+    if mots_cles:
+        txt += f"\n🔎 Mots-clés : {mots_cles}"
+    if exclure:
+        txt += f"\n🚫 Exclus : {exclure}"
+    await i.response.send_message(txt)
 
 
 @bot.tree.command(name="unwatch", description="Arrêter une surveillance")
 async def unwatch(i: discord.Interaction, recherche: str):
-    watches = [w for w in load_watches() if w["query"] != recherche.lower()]
-    save_watches(watches)
+    q = norm(recherche)
+    watches = load_watches()
+    kept = [w for w in watches if w["query"] != q]
+    if len(kept) == len(watches):
+        return await i.response.send_message(f"❌ Aucune surveillance nommée **{recherche}**. Tape /list.")
+    save_watches(kept)
     await i.response.send_message(f"🗑️ Surveillance supprimée : **{recherche}**")
 
 
@@ -157,9 +184,34 @@ async def list_watches(i: discord.Interaction):
     watches = load_watches()
     if not watches:
         return await i.response.send_message("Aucune surveillance. Utilise /watch.")
-    txt = "\n".join(f"• **{w['query']}** — x{w['ratio']}" +
-                    (f" — max {w['max_price']}€" if w["max_price"] else "") for w in watches)
-    await i.response.send_message(txt)
+    lines = []
+    for w in watches:
+        l = f"• **{w['query']}** — x{w['ratio']}"
+        if w.get("max_price"):
+            l += f" — max {w['max_price']}€"
+        if w.get("resale"):
+            l += f" — revente {w['resale']}€"
+        if w.get("keywords"):
+            l += f" — mots: {','.join(w['keywords'])}"
+        lines.append(l)
+    await i.response.send_message("\n".join(lines))
+
+
+@bot.tree.command(name="test", description="Envoie une alerte de test avec photo")
+async def test(i: discord.Interaction, recherche: str = "nike"):
+    await i.response.defer(ephemeral=True)
+    channel = bot.get_channel(ALERT_CHANNEL_ID)
+    if channel is None:
+        return await i.followup.send("❌ Salon introuvable : vérifie ALERT_CHANNEL_ID sur Railway.")
+    items = await vinted.search(norm(recherche), per_page=5, order="newest_first")
+    if not items:
+        return await i.followup.send(
+            "❌ Vinted n'a rien renvoyé (blocage probable de l'adresse du serveur). "
+            "Regarde les logs Railway.")
+    it = items[0]
+    price = get_price(it)
+    await send_alert(channel, it, price, price * 2, norm(recherche) + " (TEST)")
+    await i.followup.send("✅ Alerte de test envoyée dans le salon d'alertes.")
 
 
 @tasks.loop(seconds=SCAN_INTERVAL)
@@ -169,9 +221,13 @@ async def scanner():
         return
     for w in load_watches():
         try:
-            market = await get_market_price(w["query"])
-            if not market or market < MIN_MARKET_PRICE:
-                continue
+            manual = w.get("resale", 0)
+            if manual:
+                market = manual
+            else:
+                market = await get_market_price(w["query"])
+                if not market or market < MIN_MARKET_PRICE:
+                    continue
             items = await vinted.search(w["query"], per_page=30, order="newest_first")
             first_run = not any(it["id"] in seen for it in items)
             for it in items:
@@ -181,11 +237,16 @@ async def scanner():
                 seen.add(iid)
                 if first_run:  # au premier scan on ne spamme pas l'historique
                     continue
+                title = (it.get("title") or "").lower()
+                if w.get("keywords") and not any(k in title for k in w["keywords"]):
+                    continue
+                if any(x in title for x in w.get("exclude", [])):
+                    continue
                 price = get_price(it)
                 if price <= 0 or (w["max_price"] and price > w["max_price"]):
                     continue
                 if price * w["ratio"] <= market:
-                    await send_alert(channel, it, price, market, w["query"])
+                    await send_alert(channel, it, price, market, w["query"], bool(manual))
             await asyncio.sleep(2)  # évite de se faire bloquer
         except Exception as e:
             print(f"[scan] erreur sur '{w['query']}': {e}")
@@ -193,7 +254,7 @@ async def scanner():
         seen.clear()
 
 
-async def send_alert(channel, it: dict, price: float, market: float, query: str):
+async def send_alert(channel, it: dict, price: float, market: float, query: str, manual: bool = False):
     url = it.get("url") or f"{BASE}/items/{it['id']}"
     photo = (it.get("photo") or {}).get("url")
     profit = market - price
@@ -204,7 +265,7 @@ async def send_alert(channel, it: dict, price: float, market: float, query: str)
         description=f"Recherche : `{query}`",
     )
     embed.add_field(name="💰 Prix", value=f"{price:.2f} €")
-    embed.add_field(name="📊 Marché (médiane)", value=f"{market:.2f} €")
+    embed.add_field(name="📊 Revente (ton prix)" if manual else "📊 Marché (médiane)", value=f"{market:.2f} €")
     embed.add_field(name="📈 Marge potentielle", value=f"~{profit:.2f} € (x{market / price:.1f})")
     if it.get("brand_title"):
         embed.add_field(name="Marque", value=it["brand_title"])
