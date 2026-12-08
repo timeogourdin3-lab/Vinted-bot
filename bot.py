@@ -26,6 +26,7 @@ ALERT_CHANNEL_ID = int((os.getenv("ALERT_CHANNEL_ID", "0") or "0").strip().strip
 VINTED_DOMAIN = os.getenv("VINTED_DOMAIN", "www.vinted.fr")
 SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", "30"))        # secondes
 MARKET_REFRESH = int(os.getenv("MARKET_REFRESH", "900"))     # secondes
+PROXY_URL = os.getenv("PROXY_URL") or None  # optionnel: http://user:pass@host:port
 MIN_MARKET_PRICE = float(os.getenv("MIN_MARKET_PRICE", "15"))  # ignore les articles à faible valeur
 
 BASE = f"https://{VINTED_DOMAIN}"
@@ -61,6 +62,7 @@ class Vinted:
     def __init__(self):
         self.session: aiohttp.ClientSession | None = None
         self.lock = asyncio.Lock()
+        self.last_status = "aucune requête"
 
     async def start(self):
         self.session = aiohttp.ClientSession(headers=HEADERS)
@@ -69,8 +71,10 @@ class Vinted:
     async def refresh_cookies(self):
         # Vinted exige un cookie de session obtenu en visitant la page d'accueil
         self.session.cookie_jar.clear()
-        async with self.session.get(BASE) as r:
+        async with self.session.get(BASE, proxy=PROXY_URL) as r:
             await r.read()
+            self.last_status = f"accueil HTTP {r.status}"
+            print(f"[vinted] cookies: {self.last_status}")
 
     async def search(self, query: str, per_page=30, order="newest_first",
                      price_to: float | None = None) -> list[dict]:
@@ -78,18 +82,24 @@ class Vinted:
         if price_to:
             params["price_to"] = price_to
         for attempt in range(2):
-            async with self.session.get(API, params=params) as r:
+            async with self.session.get(API, params=params, proxy=PROXY_URL) as r:
+                self.last_status = f"recherche HTTP {r.status}"
                 if r.status in (401, 403):
+                    print(f"[vinted] {self.last_status} -> nouveaux cookies")
                     async with self.lock:
                         await self.refresh_cookies()
                     continue
                 if r.status == 429:
+                    print("[vinted] 429 trop de requêtes")
                     await asyncio.sleep(30)
                     return []
                 if r.status != 200:
+                    print(f"[vinted] {self.last_status}")
                     return []
                 data = await r.json(content_type=None)
-                return data.get("items", [])
+                items = data.get("items", [])
+                self.last_status = f"recherche HTTP 200, {len(items)} annonces"
+                return items
         return []
 
 
@@ -236,8 +246,7 @@ async def test(i: discord.Interaction, recherche: str = "nike"):
     items = await vinted.search(norm(recherche), per_page=5, order="newest_first")
     if not items:
         return await i.followup.send(
-            "❌ Vinted n'a rien renvoyé (blocage probable de l'adresse du serveur). "
-            "Regarde les logs Railway.")
+            f"❌ Vinted n'a rien renvoyé.\nDétail : **{vinted.last_status}**")
     it = items[0]
     price = get_price(it)
     await send_alert(channel, it, price, price * 2, norm(recherche) + " (TEST)")
